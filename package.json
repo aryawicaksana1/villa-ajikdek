@@ -4,12 +4,12 @@
   "description": "Secure zero-dependency Node.js + SQLite backend for Villa Ajidek Lovina rental web app",
   "private": true,
   "engines": {
-    "node": ">=22.0.0"
+    "node": "24.x"
   },
   "scripts": {
     "start": "node server.js",
     "setup-admin": "node scripts/setup-admin.js",
-    "check": "node --check server.js && node --check api/index.js && node --check lib/config.js && node --check lib/db.js && node --check lib/store.js && node --check lib/auth.js && node --check lib/security.js && node --check public/app.js && node --check public/admin.js"
+    "check": "node --check server.js && node --check api/index.js && node --check lib/config.js && node --check lib/db.js && node --check lib/store.js && node --check lib/auth.js && node --check lib/security.js && node --check public/villa.js && node --check public/admin.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2"
