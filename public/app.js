@@ -1064,6 +1064,13 @@ document.addEventListener("DOMContentLoaded", () => {
           website: $("#booking-website")?.value || "",
         }),
       });
+      const contentType = res.headers.get("content-type") || "";
+      if (res.status === 404 || res.status === 405 || (res.ok && !contentType.includes("application/json"))) {
+        // Static hosting fallback (e.g. GitHub Pages)
+        openWhatsApp(buildReservationMessage(s));
+        showToast(state.lang === "id" ? "Membuka WhatsApp..." : "Opening WhatsApp...");
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         errEl.textContent = data.error || (state.lang === "id" ? "Gagal mengirim permintaan." : "Failed to submit request.");
@@ -1253,6 +1260,17 @@ document.addEventListener("DOMContentLoaded", () => {
           website: $("#contact-website")?.value || "",
         }),
       });
+      const contentType = res.headers.get("content-type") || "";
+      if (res.status === 404 || res.status === 405 || (res.ok && !contentType.includes("application/json"))) {
+        // Static hosting fallback (e.g. GitHub Pages)
+        const text =
+          state.lang === "id"
+            ? `Halo ${VILLA_CONFIG.name}!\nNama: ${name}\nKontak: ${reach}\nPesan: ${message}`
+            : `Hello ${VILLA_CONFIG.name}!\nName: ${name}\nContact: ${reach}\nMessage: ${message}`;
+        openWhatsApp(text);
+        showToast(state.lang === "id" ? "Membuka WhatsApp..." : "Opening WhatsApp...");
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         showToast(data.error || (state.lang === "id" ? "Gagal mengirim pesan." : "Failed to send message."));
