@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Panel Pemilik — Villa Ajidek Lovina</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+
+  <!-- Login View -->
+  <main class="login-wrap" id="login-view">
+    <section class="login-card">
+      <div class="brand-line">
+        <strong>VILLA AJIDEK</strong>
+        <span>PANEL PEMILIK</span>
+      </div>
+      <h1>Masuk ke Dashboard</h1>
+      <p class="muted">Kelola reservasi, ketersediaan tanggal, pesan tamu, dan keamanan akun.</p>
+
+      <form id="login-form" class="stack-form" autocomplete="off">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" id="login-username" name="username" required autocomplete="username" placeholder="owner">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input type="password" id="login-password" name="password" required autocomplete="current-password" placeholder="••••••••••">
+        </label>
+        <div class="alert error" id="login-error" hidden></div>
+        <button type="submit" class="btn btn-primary btn-block">Masuk Aman</button>
+      </form>
+
+      <div class="login-foot">
+        <a href="/">← Kembali ke halaman utama</a>
+      </div>
+    </section>
+  </main>
+
+  <!-- Dashboard View -->
+  <div class="dash-wrap" id="dashboard-view" hidden>
+    <header class="dash-header">
+      <div class="dash-header-inner">
+        <div class="brand-line">
+          <strong>VILLA AJIDEK</strong>
+          <span>ADMIN • <em id="admin-username">owner</em></span>
+        </div>
+        <div class="dash-header-actions">
+          <a href="/" class="btn btn-ghost">Lihat Website</a>
+          <button type="button" class="btn btn-ghost" id="btn-refresh">Muat Ulang</button>
+          <button type="button" class="btn btn-danger-outline" id="btn-logout">Keluar</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="dash-main">
+      <div class="stats-row">
+        <div class="stat-card">
+          <span>Booking Menunggu</span>
+          <strong id="stat-pending">0</strong>
+        </div>
+        <div class="stat-card">
+          <span>Booking Dikonfirmasi</span>
+          <strong id="stat-confirmed">0</strong>
+        </div>
+        <div class="stat-card">
+          <span>Pesan Baru</span>
+          <strong id="stat-inquiries">0</strong>
+        </div>
+        <div class="stat-card">
+          <span>Tanggal Diblokir</span>
+          <strong id="stat-blocked">0</strong>
+        </div>
+      </div>
+
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn is-active" data-tab="bookings">Reservasi</button>
+        <button type="button" class="tab-btn" data-tab="inquiries">Pesan Tamu</button>
+        <button type="button" class="tab-btn" data-tab="dates">Blokir Tanggal</button>
+        <button type="button" class="tab-btn" data-tab="security">Keamanan &amp; Log</button>
+      </div>
+
+      <div class="alert error" id="dash-error" hidden></div>
+      <div class="alert success" id="dash-success" hidden></div>
+
+      <!-- Bookings Tab -->
+      <section class="panel" data-panel="bookings">
+        <div class="panel-head">
+          <h2>Daftar Permintaan Reservasi</h2>
+          <p class="muted">Mengonfirmasi booking otomatis mencegah tanggal ganda (<em>double booking</em>).</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kode</th>
+                <th>Check-in / Out</th>
+                <th>Tamu</th>
+                <th>Total Terverifikasi</th>
+                <th>Kontak</th>
+                <th>Status</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="bookings-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Inquiries Tab -->
+      <section class="panel" data-panel="inquiries" hidden>
+        <div class="panel-head">
+          <h2>Pesan &amp; Pertanyaan Tamu</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Waktu</th>
+                <th>Nama</th>
+                <th>Kontak</th>
+                <th>Pesan</th>
+                <th>Status</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="inquiries-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Blocked Dates Tab -->
+      <section class="panel" data-panel="dates" hidden>
+        <div class="panel-head">
+          <h2>Blokir Tanggal (Maintenance / Booking Offline)</h2>
+        </div>
+        <form id="block-date-form" class="inline-form">
+          <label class="field">
+            <span>Mulai</span>
+            <input type="date" id="block-start" required>
+          </label>
+          <label class="field">
+            <span>Sampai (Check-out)</span>
+            <input type="date" id="block-end" required>
+          </label>
+          <label class="field field-grow">
+            <span>Alasan</span>
+            <input type="text" id="block-reason" placeholder="Booking offline / Perawatan taman" maxlength="120">
+          </label>
+          <button type="submit" class="btn btn-primary">Blokir Tanggal</button>
+        </form>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mulai</th>
+                <th>Sampai</th>
+                <th>Alasan</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="blocked-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Security & Audit Tab -->
+      <section class="panel" data-panel="security" hidden>
+        <div class="security-grid">
+          <div class="sub-card">
+            <h2>Ganti Password Admin</h2>
+            <p class="muted">Mengganti password otomatis mengeluarkan seluruh sesi perangkat lain.</p>
+            <form id="change-password-form" class="stack-form">
+              <label class="field">
+                <span>Password Saat Ini</span>
+                <input type="password" id="pw-current" required autocomplete="current-password">
+              </label>
+              <label class="field">
+                <span>Password Baru (min. 10 karakter)</span>
+                <input type="password" id="pw-new" required minlength="10" autocomplete="new-password">
+              </label>
+              <button type="submit" class="btn btn-primary">Simpan Password Baru</button>
+            </form>
+          </div>
+          <div class="sub-card">
+            <h2>Audit Log Keamanan (Terbaru)</h2>
+            <div class="log-list" id="audit-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/admin.js"></script>
+</body>
+</html>

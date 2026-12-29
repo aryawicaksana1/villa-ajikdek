@@ -1,0 +1,14 @@
+{
+  "name": "villa-ajidek-lovina",
+  "version": "1.0.0",
+  "description": "Secure zero-dependency Node.js + SQLite backend for Villa Ajidek Lovina rental web app",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "setup-admin": "node scripts/setup-admin.js",
+    "check": "node --check server.js && node --check lib/config.js && node --check lib/db.js && node --check lib/auth.js && node --check lib/security.js && node --check app.js && node --check admin.js"
+  }
+}
