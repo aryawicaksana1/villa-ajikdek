@@ -6,7 +6,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const { config } = require("./lib/config");
-const { initDatabase, writeAuditLog, hasDateConflict, purgeExpiredSessions } = require("./lib/db");
+const { createStore } = require("./lib/store");
 const {
   SESSION_COOKIE_NAME,
   hashPassword,
@@ -24,7 +24,6 @@ const {
 const {
   buildSecurityHeaders,
   getClientIp,
-  RateLimiter,
   cleanText,
   todayLocalISO,
   isValidCalendarDate,
@@ -51,32 +50,56 @@ const MIME_TYPES = Object.freeze({
 // Dummy scrypt hash for constant-time timing mitigation when username is unknown
 const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(24).toString("hex"));
 
-const db = initDatabase();
-const rateLimiter = new RateLimiter();
+const store = createStore();
 const baseSecurityHeaders = buildSecurityHeaders();
+let readyPromise = null;
 
-// Bootstrap default owner account on very first run with a random strong password (never hardcoded!)
-function ensureAdminBootstrap() {
-  const row = db.prepare("SELECT COUNT(*) AS cnt FROM admin_users").get();
-  if (row.cnt > 0) return;
-  const generatedPassword = crypto.randomBytes(12).toString("base64url");
-  const pwHash = hashPassword(generatedPassword);
-  db.prepare("INSERT INTO admin_users (username, password_hash) VALUES (?, ?)").run("owner", pwHash);
-  writeAuditLog(db, "admin_bootstrap", "system", "local", "Created initial owner account");
+async function ensureReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await store.ensureSchema();
+      await store.purgeExpiredSessions();
 
-  console.log("\n============================================================");
-  console.log("  AKUN ADMIN PERTAMA DIBUAT OTOMATIS (CATAT SEKARANG!)");
-  console.log("  URL Panel : http://" + config.host + ":" + config.port + "/admin");
-  console.log("  Username  : owner");
-  console.log("  Password  : " + generatedPassword);
-  console.log("  Ganti password lewat panel admin atau: npm run setup-admin");
-  console.log("============================================================\n");
+      const count = await store.countAdminUsers();
+      if (count > 0) return;
+
+      const envUsername = config.adminBootstrap.username || "owner";
+      const envPassword = config.adminBootstrap.password;
+      const usingEnv = typeof envPassword === "string" && isStrongPassword(envPassword);
+      const initialPassword = usingEnv ? envPassword : crypto.randomBytes(12).toString("base64url");
+      const pwHash = hashPassword(initialPassword);
+
+      await store.createAdminUser(envUsername, pwHash);
+      await store.writeAuditLog(
+        "admin_bootstrap",
+        "system",
+        config.isVercel ? "vercel" : "local",
+        usingEnv ? "Created owner account from env" : "Created initial owner account"
+      );
+
+      if (!usingEnv) {
+        console.log("\n============================================================");
+        console.log("  AKUN ADMIN PERTAMA DIBUAT OTOMATIS (CATAT SEKARANG!)");
+        console.log("  URL Panel : http://" + config.host + ":" + config.port + "/admin");
+        console.log("  Username  : " + envUsername);
+        console.log("  Password  : " + initialPassword);
+        console.log("  Ganti password lewat panel admin atau: npm run setup-admin");
+        console.log("============================================================\n");
+      }
+    })().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  return readyPromise;
 }
 
-ensureAdminBootstrap();
-purgeExpiredSessions(db);
-const sessionCleanupTimer = setInterval(() => purgeExpiredSessions(db), 30 * 60 * 1000);
-if (sessionCleanupTimer.unref) sessionCleanupTimer.unref();
+const sessionCleanupTimer = config.isVercel
+  ? null
+  : setInterval(() => {
+      store.purgeExpiredSessions().catch(() => { /* ignore background cleanup errors */ });
+    }, 30 * 60 * 1000);
+if (sessionCleanupTimer && sessionCleanupTimer.unref) sessionCleanupTimer.unref();
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
@@ -164,31 +187,24 @@ function readJsonBody(req) {
   });
 }
 
-function getAuthenticatedSession(req) {
+async function getAuthenticatedSession(req) {
   const cookies = parseCookies(req.headers.cookie);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken || rawToken.length < 20) return null;
 
   const tokenHash = hashSessionToken(rawToken);
-  const session = db
-    .prepare(
-      `SELECT s.token_hash, s.admin_id, s.csrf_token, s.expires_at, u.username
-       FROM sessions s
-       JOIN admin_users u ON u.id = s.admin_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash);
-
+  const session = await store.getSessionByTokenHash(tokenHash);
   if (!session) return null;
+
   if (session.expires_at <= Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    await store.deleteSession(tokenHash);
     return null;
   }
   return session;
 }
 
-function requireAdmin(req, res, { requireCsrf = false } = {}) {
-  const session = getAuthenticatedSession(req);
+async function requireAdmin(req, res, { requireCsrf = false } = {}) {
+  const session = await getAuthenticatedSession(req);
   if (!session) {
     sendError(res, 401, "Sesi tidak valid atau sudah berakhir. Silakan masuk kembali.");
     return null;
@@ -216,17 +232,19 @@ async function handleApi(req, res, urlObj) {
   const method = req.method || "GET";
   const ip = getClientIp(req);
 
+  await ensureReady();
+
   // Origin check for state-changing requests
   if (["POST", "PATCH", "PUT", "DELETE"].includes(method) && !isOriginAllowed(req)) {
-    writeAuditLog(db, "origin_blocked", "anonymous", ip, `${method} ${pathname}`);
+    await store.writeAuditLog("origin_blocked", "anonymous", ip, `${method} ${pathname}`);
     sendError(res, 403, "Origin tidak diizinkan.");
     return;
   }
 
-  // General API rate limit
-  const generalLimit = rateLimiter.check(`api:${ip}`, 90, 60 * 1000);
+  // General API rate limit (persistent in Neon Postgres when connected!)
+  const generalLimit = await store.checkRateLimit(`api:${ip}`, 90, 60 * 1000);
   if (!generalLimit.allowed) {
-    writeAuditLog(db, "rate_limited", "anonymous", ip, `api ${pathname}`);
+    await store.writeAuditLog("rate_limited", "anonymous", ip, `api ${pathname}`);
     sendError(res, 429, "Terlalu banyak permintaan. Coba lagi sebentar.", {
       "Retry-After": String(generalLimit.retryAfterSec),
     });
@@ -235,7 +253,7 @@ async function handleApi(req, res, urlObj) {
 
   // ---------- PUBLIC ENDPOINTS ----------
   if (method === "GET" && pathname === "/api/health") {
-    sendJson(res, 200, { ok: true, status: "healthy" });
+    sendJson(res, 200, { ok: true, status: "healthy", storageMode: store.mode });
     return;
   }
 
@@ -245,29 +263,8 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (method === "GET" && pathname === "/api/availability") {
-    const today = todayLocalISO();
-    const confirmedBookings = db
-      .prepare(
-        `SELECT check_in AS start, check_out AS end, 'booked' AS type
-         FROM bookings
-         WHERE status = 'confirmed' AND check_out > ?
-         ORDER BY check_in ASC`
-      )
-      .all(today);
-
-    const blocked = db
-      .prepare(
-        `SELECT start_date AS start, end_date AS end, 'blocked' AS type
-         FROM blocked_dates
-         WHERE end_date > ?
-         ORDER BY start_date ASC`
-      )
-      .all(today);
-
-    sendJson(res, 200, {
-      ok: true,
-      unavailable: [...confirmedBookings, ...blocked].sort((a, b) => a.start.localeCompare(b.start)),
-    });
+    const unavailable = await store.getPublicUnavailable(todayLocalISO());
+    sendJson(res, 200, { ok: true, unavailable });
     return;
   }
 
@@ -279,15 +276,15 @@ async function handleApi(req, res, urlObj) {
       return;
     }
     const quote = calculateQuote(stay);
-    const conflict = hasDateConflict(db, stay.checkIn, stay.checkOut);
+    const conflict = await store.hasDateConflict(stay.checkIn, stay.checkOut);
     sendJson(res, 200, { ok: true, quote, available: !conflict.conflict });
     return;
   }
 
   if (method === "POST" && pathname === "/api/bookings") {
-    const limit = rateLimiter.check(`booking:${ip}`, 8, 15 * 60 * 1000);
+    const limit = await store.checkRateLimit(`booking:${ip}`, 8, 15 * 60 * 1000);
     if (!limit.allowed) {
-      writeAuditLog(db, "rate_limited", "anonymous", ip, "booking submit");
+      await store.writeAuditLog("rate_limited", "anonymous", ip, "booking submit");
       sendError(res, 429, "Terlalu banyak permintaan booking. Silakan tunggu beberapa menit.", {
         "Retry-After": String(limit.retryAfterSec),
       });
@@ -296,9 +293,8 @@ async function handleApi(req, res, urlObj) {
 
     const body = await readJsonBody(req);
 
-    // Honeypot bot trap
     if (cleanText(body.website, 100).length > 0) {
-      writeAuditLog(db, "honeypot_blocked", "bot", ip, "booking honeypot");
+      await store.writeAuditLog("honeypot_blocked", "bot", ip, "booking honeypot");
       sendJson(res, 200, { ok: true, filtered: true });
       return;
     }
@@ -315,66 +311,44 @@ async function handleApi(req, res, urlObj) {
     const quote = calculateQuote(stay);
 
     let bookingCode = generateBookingCode();
-    let created;
-
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const conflict = hasDateConflict(db, stay.checkIn, stay.checkOut);
-      if (conflict.conflict) {
-        db.exec("ROLLBACK");
-        sendError(
-          res,
-          409,
-          stay.lang === "en"
-            ? "Selected dates are already booked or unavailable. Please choose other dates."
-            : "Tanggal yang dipilih sudah terisi atau ditutup. Silakan pilih tanggal lain."
-        );
-        return;
-      }
-
-      // Ensure unique booking code
-      for (let i = 0; i < 5; i += 1) {
-        const exists = db.prepare("SELECT 1 FROM bookings WHERE booking_code = ?").get(bookingCode);
-        if (!exists) break;
-        bookingCode = generateBookingCode();
-      }
-
-      const stmt = db.prepare(`
-        INSERT INTO bookings (
-          booking_code, guest_name, guest_contact,
-          check_in, check_out, nights, guests,
-          addons_json, currency, lang,
-          subtotal_idr, discount_idr, cleaning_idr, addons_idr, total_idr,
-          notes, status, client_ip
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-      `);
-
-      created = stmt.run(
-        bookingCode,
-        guestName,
-        guestContact,
-        stay.checkIn,
-        stay.checkOut,
-        stay.nights,
-        stay.guests,
-        JSON.stringify(stay.addons),
-        stay.currency,
-        stay.lang,
-        quote.subtotalIDR,
-        quote.discountIDR,
-        quote.cleaningIDR,
-        quote.addonsIDR,
-        quote.totalIDR,
-        notes,
-        ip
-      );
-
-      writeAuditLog(db, "booking_created", "guest", ip, `${bookingCode} ${stay.checkIn}..${stay.checkOut}`);
-      db.exec("COMMIT");
-    } catch (err) {
-      try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-      throw err;
+    for (let i = 0; i < 5; i += 1) {
+      const exists = await store.bookingCodeExists(bookingCode);
+      if (!exists) break;
+      bookingCode = generateBookingCode();
     }
+
+    const created = await store.createBookingAtomic({
+      bookingCode,
+      guestName,
+      guestContact,
+      checkIn: stay.checkIn,
+      checkOut: stay.checkOut,
+      nights: stay.nights,
+      guests: stay.guests,
+      addons: stay.addons,
+      currency: stay.currency,
+      lang: stay.lang,
+      subtotalIDR: quote.subtotalIDR,
+      discountIDR: quote.discountIDR,
+      cleaningIDR: quote.cleaningIDR,
+      addonsIDR: quote.addonsIDR,
+      totalIDR: quote.totalIDR,
+      notes,
+      clientIp: ip,
+    });
+
+    if (created.conflict) {
+      sendError(
+        res,
+        409,
+        stay.lang === "en"
+          ? "Selected dates are already booked or unavailable. Please choose other dates."
+          : "Tanggal yang dipilih sudah terisi atau ditutup. Silakan pilih tanggal lain."
+      );
+      return;
+    }
+
+    await store.writeAuditLog("booking_created", "guest", ip, `${bookingCode} ${stay.checkIn}..${stay.checkOut}`);
 
     const message = buildBookingMessage({
       bookingCode,
@@ -390,7 +364,7 @@ async function handleApi(req, res, urlObj) {
 
     sendJson(res, 201, {
       ok: true,
-      id: Number(created.lastInsertRowid),
+      id: created.id,
       bookingCode,
       quote,
       message,
@@ -400,9 +374,9 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/inquiries") {
-    const limit = rateLimiter.check(`inquiry:${ip}`, 8, 15 * 60 * 1000);
+    const limit = await store.checkRateLimit(`inquiry:${ip}`, 8, 15 * 60 * 1000);
     if (!limit.allowed) {
-      writeAuditLog(db, "rate_limited", "anonymous", ip, "inquiry submit");
+      await store.writeAuditLog("rate_limited", "anonymous", ip, "inquiry submit");
       sendError(res, 429, "Terlalu banyak pesan terkirim. Silakan tunggu beberapa menit.", {
         "Retry-After": String(limit.retryAfterSec),
       });
@@ -411,9 +385,8 @@ async function handleApi(req, res, urlObj) {
 
     const body = await readJsonBody(req);
 
-    // Honeypot bot trap
     if (cleanText(body.website, 100).length > 0) {
-      writeAuditLog(db, "honeypot_blocked", "bot", ip, "inquiry honeypot");
+      await store.writeAuditLog("honeypot_blocked", "bot", ip, "inquiry honeypot");
       sendJson(res, 200, { ok: true, filtered: true });
       return;
     }
@@ -436,11 +409,8 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
-    db.prepare(
-      "INSERT INTO inquiries (name, contact, message, lang, status, client_ip) VALUES (?, ?, ?, ?, 'new', ?)"
-    ).run(name, contact, message, lang, ip);
-
-    writeAuditLog(db, "inquiry_created", "guest", ip, `From ${name}`);
+    await store.createInquiry({ name, contact, message, lang, clientIp: ip });
+    await store.writeAuditLog("inquiry_created", "guest", ip, `From ${name}`);
 
     const waText =
       lang === "en"
@@ -456,9 +426,9 @@ async function handleApi(req, res, urlObj) {
 
   // ---------- ADMIN AUTH ENDPOINTS ----------
   if (method === "POST" && pathname === "/api/admin/login") {
-    const limit = rateLimiter.check(`login:${ip}`, 5, 15 * 60 * 1000);
+    const limit = await store.checkRateLimit(`login:${ip}`, 5, 15 * 60 * 1000);
     if (!limit.allowed) {
-      writeAuditLog(db, "login_rate_limited", "anonymous", ip, "Too many attempts");
+      await store.writeAuditLog("login_rate_limited", "anonymous", ip, "Too many attempts");
       sendError(res, 429, "Terlalu banyak percobaan login gagal. Coba lagi dalam 15 menit.", {
         "Retry-After": String(limit.retryAfterSec),
       });
@@ -474,32 +444,26 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
-    const user = db
-      .prepare("SELECT id, username, password_hash FROM admin_users WHERE username = ?")
-      .get(username);
-
+    const user = await store.getAdminByUsername(username);
     const passwordValid = user
       ? verifyPassword(password, user.password_hash)
       : verifyPassword(password, DUMMY_PASSWORD_HASH) && false;
 
     if (!passwordValid || !user) {
-      writeAuditLog(db, "login_failed", username, ip, "Invalid credentials");
+      await store.writeAuditLog("login_failed", username, ip, "Invalid credentials");
       sendError(res, 401, "Username atau password salah.");
       return;
     }
 
-    rateLimiter.reset(`login:${ip}`);
+    await store.resetRateLimit(`login:${ip}`);
 
     const rawToken = generateSessionToken();
     const tokenHash = hashSessionToken(rawToken);
     const csrfToken = generateCsrfToken();
     const expiresAt = Date.now() + config.sessionTtlMs;
 
-    db.prepare(
-      "INSERT INTO sessions (token_hash, admin_id, csrf_token, expires_at) VALUES (?, ?, ?, ?)"
-    ).run(tokenHash, user.id, csrfToken, expiresAt);
-
-    writeAuditLog(db, "login_success", user.username, ip, "Session started");
+    await store.createSession(tokenHash, user.id, csrfToken, expiresAt);
+    await store.writeAuditLog("login_success", user.username, ip, "Session started");
 
     sendJson(
       res,
@@ -511,72 +475,39 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (method === "POST" && pathname === "/api/admin/logout") {
-    const session = getAuthenticatedSession(req);
+    const session = await getAuthenticatedSession(req);
     if (session) {
       const headerToken = String(req.headers["x-csrf-token"] || "");
       if (!headerToken || !safeEqualStrings(headerToken, session.csrf_token)) {
         sendError(res, 403, "Verifikasi CSRF gagal.");
         return;
       }
-      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(session.token_hash);
-      writeAuditLog(db, "logout", session.username, ip, "Session revoked");
+      await store.deleteSession(session.token_hash);
+      await store.writeAuditLog("logout", session.username, ip, "Session revoked");
     }
     sendJson(res, 200, { ok: true }, { "Set-Cookie": buildClearSessionCookie() });
     return;
   }
 
   if (method === "GET" && pathname === "/api/admin/me") {
-    const session = requireAdmin(req, res);
+    const session = await requireAdmin(req, res);
     if (!session) return;
-    sendJson(res, 200, {
-      ok: true,
-      username: session.username,
-      csrfToken: session.csrf_token,
-    });
+    sendJson(res, 200, { ok: true, username: session.username, csrfToken: session.csrf_token });
     return;
   }
 
   // ---------- PROTECTED ADMIN DATA ENDPOINTS ----------
   if (method === "GET" && pathname === "/api/admin/dashboard") {
-    const session = requireAdmin(req, res);
+    const session = await requireAdmin(req, res);
     if (!session) return;
 
-    const bookings = db
-      .prepare(
-        `SELECT id, booking_code, guest_name, guest_contact, check_in, check_out, nights, guests,
-                addons_json, currency, subtotal_idr, discount_idr, cleaning_idr, addons_idr, total_idr,
-                notes, status, created_at
-         FROM bookings
-         ORDER BY created_at DESC
-         LIMIT 200`
-      )
-      .all();
-
-    const inquiries = db
-      .prepare(
-        `SELECT id, name, contact, message, lang, status, created_at
-         FROM inquiries
-         ORDER BY created_at DESC
-         LIMIT 200`
-      )
-      .all();
-
-    const blockedDates = db
-      .prepare(
-        `SELECT id, start_date, end_date, reason, created_at
-         FROM blocked_dates
-         ORDER BY start_date ASC`
-      )
-      .all();
-
-    const auditLogs = db
-      .prepare(
-        `SELECT id, event_type, actor, ip_address, detail, created_at
-         FROM audit_logs
-         ORDER BY id DESC
-         LIMIT 40`
-      )
-      .all();
+    await store.purgeExpiredSessions();
+    const [bookings, inquiries, blockedDates, auditLogs] = await Promise.all([
+      store.listBookings(),
+      store.listInquiries(),
+      store.listBlockedDates(),
+      store.listAuditLogs(),
+    ]);
 
     const stats = {
       pendingBookings: bookings.filter((b) => b.status === "pending").length,
@@ -585,7 +516,7 @@ async function handleApi(req, res, urlObj) {
       blockedRanges: blockedDates.length,
     };
 
-    sendJson(res, 200, { ok: true, stats, bookings, inquiries, blockedDates, auditLogs });
+    sendJson(res, 200, { ok: true, storageMode: store.mode, stats, bookings, inquiries, blockedDates, auditLogs });
     return;
   }
 
@@ -598,7 +529,7 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (method === "PATCH") {
-      const session = requireAdmin(req, res, { requireCsrf: true });
+      const session = await requireAdmin(req, res, { requireCsrf: true });
       if (!session) return;
       const body = await readJsonBody(req);
       const nextStatus = cleanText(body.status, 20);
@@ -607,43 +538,36 @@ async function handleApi(req, res, urlObj) {
         return;
       }
 
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const existing = db.prepare("SELECT id, booking_code, check_in, check_out, status FROM bookings WHERE id = ?").get(id);
-        if (!existing) {
-          db.exec("ROLLBACK");
-          sendError(res, 404, "Booking tidak ditemukan.");
-          return;
-        }
-        if (nextStatus === "confirmed") {
-          const conflict = hasDateConflict(db, existing.check_in, existing.check_out, existing.id);
-          if (conflict.conflict) {
-            db.exec("ROLLBACK");
-            sendError(res, 409, `Tidak bisa dikonfirmasi: bentrok dengan ${conflict.type} (${conflict.ref}).`);
-            return;
-          }
-        }
-        db.prepare("UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?").run(nextStatus, id);
-        writeAuditLog(db, "booking_status_changed", session.username, ip, `${existing.booking_code}: ${existing.status} -> ${nextStatus}`);
-        db.exec("COMMIT");
-      } catch (err) {
-        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-        throw err;
+      const result = await store.updateBookingStatusAtomic(id, nextStatus);
+      if (result.status === "not_found") {
+        sendError(res, 404, "Booking tidak ditemukan.");
+        return;
+      }
+      if (result.status === "conflict") {
+        const c = result.conflict;
+        sendError(res, 409, `Tidak bisa dikonfirmasi: bentrok dengan ${c.type} (${c.ref}).`);
+        return;
       }
 
+      await store.writeAuditLog(
+        "booking_status_changed",
+        session.username,
+        ip,
+        `${result.existing.booking_code}: ${result.existing.status} -> ${nextStatus}`
+      );
       sendJson(res, 200, { ok: true, id, status: nextStatus });
       return;
     }
 
     if (method === "DELETE") {
-      const session = requireAdmin(req, res, { requireCsrf: true });
+      const session = await requireAdmin(req, res, { requireCsrf: true });
       if (!session) return;
-      const info = db.prepare("DELETE FROM bookings WHERE id = ?").run(id);
-      if (info.changes === 0) {
+      const deleted = await store.deleteBooking(id);
+      if (!deleted) {
         sendError(res, 404, "Booking tidak ditemukan.");
         return;
       }
-      writeAuditLog(db, "booking_deleted", session.username, ip, `id=${id}`);
+      await store.writeAuditLog("booking_deleted", session.username, ip, `id=${id}`);
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -658,7 +582,7 @@ async function handleApi(req, res, urlObj) {
     }
 
     if (method === "PATCH") {
-      const session = requireAdmin(req, res, { requireCsrf: true });
+      const session = await requireAdmin(req, res, { requireCsrf: true });
       if (!session) return;
       const body = await readJsonBody(req);
       const nextStatus = cleanText(body.status, 20);
@@ -666,32 +590,32 @@ async function handleApi(req, res, urlObj) {
         sendError(res, 400, "Status pesan tidak valid.");
         return;
       }
-      const info = db.prepare("UPDATE inquiries SET status = ?, updated_at = datetime('now') WHERE id = ?").run(nextStatus, id);
-      if (info.changes === 0) {
+      const updated = await store.updateInquiryStatus(id, nextStatus);
+      if (!updated) {
         sendError(res, 404, "Pesan tidak ditemukan.");
         return;
       }
-      writeAuditLog(db, "inquiry_status_changed", session.username, ip, `id=${id} -> ${nextStatus}`);
+      await store.writeAuditLog("inquiry_status_changed", session.username, ip, `id=${id} -> ${nextStatus}`);
       sendJson(res, 200, { ok: true, id, status: nextStatus });
       return;
     }
 
     if (method === "DELETE") {
-      const session = requireAdmin(req, res, { requireCsrf: true });
+      const session = await requireAdmin(req, res, { requireCsrf: true });
       if (!session) return;
-      const info = db.prepare("DELETE FROM inquiries WHERE id = ?").run(id);
-      if (info.changes === 0) {
+      const deleted = await store.deleteInquiry(id);
+      if (!deleted) {
         sendError(res, 404, "Pesan tidak ditemukan.");
         return;
       }
-      writeAuditLog(db, "inquiry_deleted", session.username, ip, `id=${id}`);
+      await store.writeAuditLog("inquiry_deleted", session.username, ip, `id=${id}`);
       sendJson(res, 200, { ok: true });
       return;
     }
   }
 
   if (method === "POST" && pathname === "/api/admin/blocked-dates") {
-    const session = requireAdmin(req, res, { requireCsrf: true });
+    const session = await requireAdmin(req, res, { requireCsrf: true });
     if (!session) return;
     const body = await readJsonBody(req);
     const startDate = cleanText(body.startDate, 10);
@@ -703,36 +627,33 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
-    const info = db
-      .prepare("INSERT INTO blocked_dates (start_date, end_date, reason) VALUES (?, ?, ?)")
-      .run(startDate, endDate, reason);
-
-    writeAuditLog(db, "date_blocked", session.username, ip, `${startDate}..${endDate}`);
-    sendJson(res, 201, { ok: true, id: Number(info.lastInsertRowid) });
+    const id = await store.createBlockedDate(startDate, endDate, reason);
+    await store.writeAuditLog("date_blocked", session.username, ip, `${startDate}..${endDate}`);
+    sendJson(res, 201, { ok: true, id });
     return;
   }
 
   const blockedMatch = pathname.match(/^\/api\/admin\/blocked-dates\/(\d+)$/);
   if (blockedMatch && method === "DELETE") {
-    const session = requireAdmin(req, res, { requireCsrf: true });
+    const session = await requireAdmin(req, res, { requireCsrf: true });
     if (!session) return;
     const id = parsePositiveId(blockedMatch[1]);
     if (!id) {
       sendError(res, 400, "ID tidak valid.");
       return;
     }
-    const info = db.prepare("DELETE FROM blocked_dates WHERE id = ?").run(id);
-    if (info.changes === 0) {
+    const deleted = await store.deleteBlockedDate(id);
+    if (!deleted) {
       sendError(res, 404, "Rentang blokir tidak ditemukan.");
       return;
     }
-    writeAuditLog(db, "date_unblocked", session.username, ip, `id=${id}`);
+    await store.writeAuditLog("date_unblocked", session.username, ip, `id=${id}`);
     sendJson(res, 200, { ok: true });
     return;
   }
 
   if (method === "POST" && pathname === "/api/admin/change-password") {
-    const session = requireAdmin(req, res, { requireCsrf: true });
+    const session = await requireAdmin(req, res, { requireCsrf: true });
     if (!session) return;
     const body = await readJsonBody(req);
     const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
@@ -743,18 +664,17 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
-    const user = db.prepare("SELECT id, password_hash FROM admin_users WHERE id = ?").get(session.admin_id);
+    const user = await store.getAdminById(session.admin_id);
     if (!user || !verifyPassword(currentPassword, user.password_hash)) {
-      writeAuditLog(db, "password_change_failed", session.username, ip, "Wrong current password");
+      await store.writeAuditLog("password_change_failed", session.username, ip, "Wrong current password");
       sendError(res, 401, "Password saat ini salah.");
       return;
     }
 
     const newHash = hashPassword(newPassword);
-    db.prepare("UPDATE admin_users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(newHash, user.id);
-    // Revoke all other sessions for safety
-    db.prepare("DELETE FROM sessions WHERE admin_id = ? AND token_hash != ?").run(user.id, session.token_hash);
-    writeAuditLog(db, "password_changed", session.username, ip, "Other sessions revoked");
+    await store.updateAdminPassword(user.id, newHash);
+    await store.deleteOtherSessions(user.id, session.token_hash);
+    await store.writeAuditLog("password_changed", session.username, ip, "Other sessions revoked");
 
     sendJson(res, 200, { ok: true });
     return;
@@ -805,7 +725,7 @@ function serveStatic(req, res, urlObj) {
   fs.createReadStream(resolved.filePath).pipe(res);
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   try {
     const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     if (urlObj.pathname.startsWith("/api/")) {
@@ -825,7 +745,9 @@ const server = http.createServer(async (req, res) => {
       res.end();
     }
   }
-});
+}
+
+const server = http.createServer(handleRequest);
 
 // Slowloris / timeout protections
 server.headersTimeout = 15000;
@@ -833,21 +755,27 @@ server.requestTimeout = 20000;
 server.keepAliveTimeout = 5000;
 
 function shutdown() {
-  clearInterval(sessionCleanupTimer);
+  if (sessionCleanupTimer) clearInterval(sessionCleanupTimer);
   server.close(() => {
-    try { db.close(); } catch { /* ignore */ }
+    store.close();
     process.exit(0);
   });
 }
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
-
 if (require.main === module) {
-  server.listen(config.port, config.host, () => {
-    console.log(`Villa Ajidek secure server running at http://${config.host}:${config.port}`);
-    console.log(`Owner admin panel: http://${config.host}:${config.port}/admin`);
-  });
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  ensureReady()
+    .then(() => {
+      server.listen(config.port, config.host, () => {
+        console.log(`Villa Ajidek secure server running at http://${config.host}:${config.port} (${store.mode})`);
+        console.log(`Owner admin panel: http://${config.host}:${config.port}/admin`);
+      });
+    })
+    .catch((err) => {
+      console.error("[BOOTSTRAP ERROR]", err);
+      process.exit(1);
+    });
 }
 
-module.exports = { server, db };
+module.exports = { server, handleRequest, store, ensureReady, db: store.rawDb };

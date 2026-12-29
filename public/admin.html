@@ -84,6 +84,12 @@
         <button type="button" class="tab-btn" data-tab="security">Keamanan &amp; Log</button>
       </div>
 
+      <div class="alert success" id="storage-ok" hidden>
+        Database permanen aktif: <strong>Neon Postgres</strong> (data aman tersimpan lintas deploy &amp; restart).
+      </div>
+      <div class="alert error" id="storage-warning" hidden>
+        Mode Vercel sementara (<code>/tmp</code>): data SQLite dapat terhapus saat server <em>restart / cold start</em>. Hubungkan database <strong>Neon Postgres</strong> dari tab <strong>Storage</strong> di Vercel agar data permanen!
+      </div>
       <div class="alert error" id="dash-error" hidden></div>
       <div class="alert success" id="dash-success" hidden></div>
 

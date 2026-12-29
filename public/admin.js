@@ -200,6 +200,8 @@ async function loadDashboard() {
   showMsg("#dash-error", "");
   try {
     const data = await apiFetch("/api/admin/dashboard");
+    $("#storage-ok").hidden = data.storageMode !== "neon-postgres";
+    $("#storage-warning").hidden = data.storageMode !== "vercel-tmp-ephemeral";
     $("#stat-pending").textContent = String(data.stats.pendingBookings);
     $("#stat-confirmed").textContent = String(data.stats.confirmedBookings);
     $("#stat-inquiries").textContent = String(data.stats.newInquiries);

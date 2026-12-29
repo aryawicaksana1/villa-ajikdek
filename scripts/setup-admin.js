@@ -1,7 +1,7 @@
 "use strict";
 
 const readline = require("node:readline");
-const { initDatabase, writeAuditLog } = require("../lib/db");
+const { createStore } = require("../lib/store");
 const { hashPassword, isStrongPassword } = require("../lib/auth");
 
 function ask(rl, prompt) {
@@ -30,25 +30,29 @@ async function main() {
       return;
     }
 
-    const db = initDatabase();
+    const store = createStore();
+    await store.ensureSchema();
     const pwHash = hashPassword(password);
-    const existing = db.prepare("SELECT id FROM admin_users WHERE username = ?").get(username);
+    const existing = await store.getAdminByUsername(username);
 
     if (existing) {
-      db.prepare("UPDATE admin_users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(pwHash, existing.id);
-      db.prepare("DELETE FROM sessions WHERE admin_id = ?").run(existing.id);
-      writeAuditLog(db, "admin_password_reset_cli", username, "local", "Reset via setup-admin CLI");
-      console.log(`Password untuk akun "${username}" berhasil diperbarui dan semua sesi lama dicabut.`);
+      await store.updateAdminPassword(existing.id, pwHash);
+      await store.deleteOtherSessions(existing.id, "");
+      await store.writeAuditLog("admin_password_reset_cli", username, "local", "Reset via setup-admin CLI");
+      console.log(`Password untuk akun "${username}" berhasil diperbarui di (${store.mode}) dan semua sesi lama dicabut.`);
     } else {
-      db.prepare("INSERT INTO admin_users (username, password_hash) VALUES (?, ?)").run(username, pwHash);
-      writeAuditLog(db, "admin_created_cli", username, "local", "Created via setup-admin CLI");
-      console.log(`Akun admin "${username}" berhasil dibuat.`);
+      await store.createAdminUser(username, pwHash);
+      await store.writeAuditLog("admin_created_cli", username, "local", "Created via setup-admin CLI");
+      console.log(`Akun admin "${username}" berhasil dibuat di (${store.mode}).`);
     }
 
-    db.close();
+    store.close();
   } finally {
     rl.close();
   }
 }
 
-main();
+main().catch((err) => {
+  console.error("Gagal mengatur akun admin:", err);
+  process.exit(1);
+});
