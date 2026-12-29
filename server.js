@@ -47,8 +47,14 @@ const MIME_TYPES = Object.freeze({
   ".svg": "image/svg+xml",
 });
 
-// Dummy scrypt hash for constant-time timing mitigation when username is unknown
-const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(24).toString("hex"));
+// Lazily generated dummy scrypt hash for constant-time timing mitigation when username is unknown
+let _dummyPasswordHash = null;
+function getDummyPasswordHash() {
+  if (!_dummyPasswordHash) {
+    _dummyPasswordHash = hashPassword(crypto.randomBytes(24).toString("hex"));
+  }
+  return _dummyPasswordHash;
+}
 
 const store = createStore();
 const baseSecurityHeaders = buildSecurityHeaders();
@@ -134,6 +140,43 @@ function readJsonBody(req) {
       err.closeConnection = true;
       reject(err);
       return;
+    }
+
+    // Handle pre-parsed req.body on Vercel serverless runtime (prevents stream hang / 504!)
+    if (req.body !== undefined && req.body !== null) {
+      try {
+        let parsed = req.body;
+        if (Buffer.isBuffer(parsed)) {
+          if (parsed.length > config.maxBodyBytes) {
+            const err = new Error("Ukuran data terlalu besar.");
+            err.statusCode = 413;
+            reject(err);
+            return;
+          }
+          parsed = JSON.parse(parsed.toString("utf8") || "{}");
+        } else if (typeof parsed === "string") {
+          if (Buffer.byteLength(parsed) > config.maxBodyBytes) {
+            const err = new Error("Ukuran data terlalu besar.");
+            err.statusCode = 413;
+            reject(err);
+            return;
+          }
+          parsed = JSON.parse(parsed || "{}");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("Format JSON tidak valid.");
+          err.statusCode = 400;
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+        return;
+      } catch {
+        const err = new Error("JSON tidak dapat dibaca.");
+        err.statusCode = 400;
+        reject(err);
+        return;
+      }
     }
 
     let size = 0;
@@ -232,6 +275,15 @@ async function handleApi(req, res, urlObj) {
   const method = req.method || "GET";
   const ip = getClientIp(req);
 
+  if (method === "GET" && pathname === "/api/health") {
+    sendJson(res, 200, {
+      ok: true,
+      status: store.mode === "unconfigured" ? "needs-database" : "healthy",
+      storageMode: store.mode,
+    });
+    return;
+  }
+
   await ensureReady();
 
   // Origin check for state-changing requests
@@ -252,11 +304,6 @@ async function handleApi(req, res, urlObj) {
   }
 
   // ---------- PUBLIC ENDPOINTS ----------
-  if (method === "GET" && pathname === "/api/health") {
-    sendJson(res, 200, { ok: true, status: "healthy", storageMode: store.mode });
-    return;
-  }
-
   if (method === "GET" && pathname === "/api/config") {
     sendJson(res, 200, { ok: true, villa: config.villa });
     return;
@@ -447,7 +494,7 @@ async function handleApi(req, res, urlObj) {
     const user = await store.getAdminByUsername(username);
     const passwordValid = user
       ? verifyPassword(password, user.password_hash)
-      : verifyPassword(password, DUMMY_PASSWORD_HASH) && false;
+      : verifyPassword(password, getDummyPasswordHash()) && false;
 
     if (!passwordValid || !user) {
       await store.writeAuditLog("login_failed", username, ip, "Invalid credentials");
